@@ -1,161 +1,236 @@
 #!/usr/bin/env python3
-"""Etapa 1 - verifica acesso SSH em uma lista de hosts.
-
-Uso:
-    python3 probe.py hosts.txt usuario
-"""
-
+import argparse
 import csv
 import getpass
 import socket
-import sys
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-
 import paramiko
 
-# ---------------------------------------------------------------
-# parametros de ajuste
-# ---------------------------------------------------------------
-TIMEOUT = 5              # segundos, por fase da conexao
-LIMITE_LENTO = 2.0       # acima disso o host e classificado como LENTO
-MAX_WORKERS = 20         # conexoes simultaneas
-SAIDA_DIR = Path("out")
-
-
-def classificar(hostname, usuario, senha, porta=22):
-    """Sonda um host e devolve um dicionario com o resultado."""
-    inicio = time.monotonic()
-    r = {
-        "hostname": hostname,
-        "status": None,
-        "latencia_ms": None,
-        "detalhe": "",
-        "sondado_em": datetime.now().isoformat(timespec="seconds"),
-    }
-
-    # 1. TCP primeiro: separa "nao existe rede" de "SSH recusou"
-    try:
-        with socket.create_connection((hostname, porta), timeout=TIMEOUT):
-            pass
-    except socket.gaierror:
-        r["status"], r["detalhe"] = "INACESSIVEL", "hostname nao resolve"
-        return r
-    except socket.timeout:
-        r["status"], r["detalhe"] = "INACESSIVEL", "timeout TCP"
-        return r
-    except ConnectionRefusedError:
-        r["status"], r["detalhe"] = "INACESSIVEL", "porta recusada"
-        return r
-    except OSError as e:
-        r["status"], r["detalhe"] = "INACESSIVEL", f"erro de rede: {e}"
-        return r
-
-    # 2. handshake SSH com autenticacao por senha
-    cliente = paramiko.SSHClient()
-    cliente.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    try:
-        cliente.connect(
-            hostname=hostname,
-            port=porta,
-            username=usuario,
-            password=senha,
-            timeout=TIMEOUT,
-            banner_timeout=TIMEOUT,
-            auth_timeout=TIMEOUT,
-            look_for_keys=False,   # nao tenta chave
-            allow_agent=False,     # nao consulta o agente
-        )
-    except paramiko.AuthenticationException:
-        r["status"], r["detalhe"] = "AUTH_FALHOU", "senha rejeitada"
-        return r
-    except paramiko.SSHException as e:
-        r["status"], r["detalhe"] = "INACESSIVEL", f"falha SSH: {e}"
-        return r
-    except socket.timeout:
-        r["status"], r["detalhe"] = "INACESSIVEL", "timeout no banner"
-        return r
-
-    # 3. comando de prova: conectar nao e o mesmo que executar
-    try:
-        _, stdout, _ = cliente.exec_command("echo ok", timeout=TIMEOUT)
-        saida = stdout.read().decode(errors="replace").strip()
-        if saida != "ok":
-            r["status"], r["detalhe"] = "DEGRADADO", f"comando retornou {saida!r}"
-            return r
-    except Exception as e:
-        r["status"], r["detalhe"] = "DEGRADADO", f"exec falhou: {e}"
-        return r
-    finally:
-        cliente.close()
-
-    latencia = (time.monotonic() - inicio) * 1000
-    r["latencia_ms"] = round(latencia)
-    r["status"] = "LENTO" if latencia / 1000 > LIMITE_LENTO else "OK"
-    return r
+TIMEOUT = 5
+MAX_WORKERS = 20
+LIMITE_LENTO = 2.0
+SAIDA_DIR = Path('out')
 
 
 def ler_hosts(caminho):
-    """Le um hostname por linha, ignorando vazias e comentarios."""
-    nomes = []
-    for linha in Path(caminho).read_text(encoding="utf-8").splitlines():
-        linha = linha.strip()
-        if linha and not linha.startswith("#"):
-            nomes.append(linha)
-    return nomes
+    return list(dict.fromkeys(l.strip().lower() for l in
+        Path(caminho).read_text(encoding='utf-8-sig').splitlines()
+        if l.strip() and not l.lstrip().startswith('#')))
+
+
+def ler_blacklist(caminho):
+    if not caminho or not Path(caminho).exists():
+        return {}
+    linhas = Path(caminho).read_text(encoding='utf-8-sig').splitlines()
+    registros = {}
+    for linha in csv.reader(linhas, delimiter=';'):
+        if not linha or not linha[0].strip() or linha[0].lstrip().startswith('#'):
+            continue
+        host = linha[0].strip().lower()
+        if host == 'hostname':
+            continue
+        registros[host] = linha[1].strip() if len(linha) > 1 else 'Exclusão manual'
+    return registros
+
+
+def salvar_blacklist(caminho, registros):
+    with open(caminho, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f, delimiter=';')
+        w.writerow(['hostname', 'motivo'])
+        w.writerows(sorted(registros.items()))
+
+
+def mostrar(registros):
+    for i, (host, motivo) in enumerate(sorted(registros.items()), 1):
+        print(f'{i:4}  {host:40} {motivo}')
+
+
+def administrar(args, registros):
+    if args.add is not None or args.add_file or args.select:
+        hosts = args.add or []
+        if args.add_file:
+            hosts += ler_hosts(args.add_file)
+        if args.select:
+            candidatos = ler_hosts(args.select)
+            for i, host in enumerate(candidatos, 1):
+                print(f'{i:4}  {host}')
+            numeros = input('Números ou intervalos (ex.: 1,3-5): ')
+            for parte in numeros.split(','):
+                limites = parte.strip().split('-')
+                a, b = int(limites[0]), int(limites[-1])
+                if not 1 <= a <= b <= len(candidatos):
+                    raise SystemExit('Seleção fora da lista.')
+                hosts += candidatos[a-1:b]
+        motivo = args.reason or input('Motivo: ')
+        for host in hosts:
+            registros[host.strip().lower()] = motivo
+        salvar_blacklist(args.blacklist, registros)
+        mostrar(registros)
+        return
+    while True:
+        mostrar(registros)
+        acao = input('[A] Adicionar [E] Editar [R] Remover [L] Listar [S] Sair: ').lower()
+        if acao == 's':
+            return
+        if acao in ('a', 'e', 'r'):
+            host = input('Hostname: ').strip().lower()
+            if acao == 'r':
+                registros.pop(host, None)
+            elif host:
+                registros[host] = input('Motivo: ')
+            salvar_blacklist(args.blacklist, registros)
+
+
+def rede(host):
+    try:
+        socket.getaddrinfo(host, 22, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return 'Nome não encontrado no DNS'
+    p = subprocess.run(['ping', '-c', '1', '-W', str(TIMEOUT), host],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if p.returncode:
+        return 'Não responde ao ping'
+    try:
+        with socket.create_connection((host, 22), timeout=TIMEOUT):
+            pass
+    except OSError:
+        return 'Porta SSH 22 inacessível'
+    return ''
+
+
+def conectar(host, usuario, senha):
+    cliente = paramiko.SSHClient()
+    cliente.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        cliente.connect(host, username=usuario, password=senha,
+                        timeout=TIMEOUT, banner_timeout=TIMEOUT,
+                        auth_timeout=TIMEOUT, look_for_keys=False, allow_agent=False)
+        return cliente
+    except Exception:
+        cliente.close()
+        raise
+
+
+def validar(candidatos, usuario):
+    senha = getpass.getpass(f'Senha para {usuario}: ')
+    rejeicoes = 0
+    for host in candidatos:
+        while True:
+            try:
+                cliente = conectar(host, usuario, senha)
+                cliente.close()
+                print(f'Senha validada em {host}.')
+                return senha
+            except paramiko.AuthenticationException:
+                rejeicoes += 1
+                if rejeicoes == 2:
+                    raise SystemExit('Duas autenticações rejeitadas. Sondagem encerrada.')
+                senha = getpass.getpass('Autenticação rejeitada. Digite a senha novamente: ')
+            except (OSError, paramiko.SSHException) as e:
+                print(f'{host}: não foi possível validar a senha ({e}).')
+                break
+    raise SystemExit('Nenhum servidor permitiu validar a senha.')
+
+
+def sondar(host, usuario, senha):
+    inicio = time.monotonic()
+    cliente = None
+    try:
+        cliente = conectar(host, usuario, senha)
+        _, stdout, _ = cliente.exec_command('uname -s', timeout=TIMEOUT)
+        sistema = stdout.read().decode(errors='replace').strip()
+        if sistema != 'Linux':
+            return ('Excluído', sistema or 'Sistema não identificado',
+                    'Não confirmou Linux', '')
+        _, stdout, _ = cliente.exec_command('cat /etc/os-release', timeout=TIMEOUT)
+        dados = stdout.read().decode(errors='replace')
+        nome = next((l.split('=', 1)[1].strip('"') for l in dados.splitlines()
+                     if l.startswith('PRETTY_NAME=')), '')
+        if not nome:
+            return ('Pendente', 'Linux', 'Distribuição não identificada', '')
+        ms = round((time.monotonic() - inicio) * 1000)
+        return ('Linux', nome, 'Acesso lento' if ms > LIMITE_LENTO * 1000 else 'Acesso confirmado', ms)
+    except paramiko.AuthenticationException:
+        return ('Pendente', 'Não identificado', 'Autenticação rejeitada', '')
+    except (OSError, paramiko.SSHException) as e:
+        return ('Pendente', 'Não identificado', 'Falha na sessão ou execução SSH', '')
+    finally:
+        if cliente:
+            cliente.close()
+
+
+def relatorio(resultados):
+    SAIDA_DIR.mkdir(exist_ok=True)
+    pasta = SAIDA_DIR / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    pasta.mkdir()
+    with (pasta / 'relatorio.csv').open('w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f, delimiter=';')
+        w.writerow(['Servidor', 'Situação', 'Sistema', 'Motivo', 'Tempo SSH (ms)'])
+        for host, dados in sorted(resultados.items()):
+            w.writerow([host, *dados])
+    linux = [h for h, d in sorted(resultados.items()) if d[0] == 'Linux']
+    (pasta / 'linux.txt').write_text(''.join(h + '\n' for h in linux), encoding='utf-8')
+    salvar_blacklist(pasta / 'exclusoes.csv', {h: d[2] if d[1] == 'Não identificado' else f'{d[1]}: {d[2]}'
+        for h, d in resultados.items() if d[0] != 'Linux'})
+    print(f'\nLinux confirmados: {len(linux)} de {len(resultados)}. Arquivos: {pasta}')
 
 
 def main():
-    if len(sys.argv) < 3:
-        sys.exit("uso: python3 probe.py  ")
+    p = argparse.ArgumentParser()
+    p.add_argument('arquivo', nargs='?')
+    p.add_argument('usuario', nargs='?')
+    p.add_argument('--blacklist')
+    p.add_argument('--add', nargs='+')
+    p.add_argument('--add-file')
+    p.add_argument('--select')
+    p.add_argument('--reason')
+    p.add_argument('--auth-host', help='Servidor Linux conhecido para validar a senha')
+    args = p.parse_args()
+    if not args.arquivo:
+        if not args.blacklist:
+            p.error('Informe uma lista de hosts ou --blacklist.')
+        administrar(args, ler_blacklist(args.blacklist))
+        return
+    if not args.usuario:
+        p.error('Informe o usuário SSH.')
+    if args.add or args.add_file or args.select or args.reason:
+        p.error('Use os argumentos de edição sem uma lista posicional.')
+    caminho = args.blacklist
+    registros = ler_blacklist(caminho)
+    resultados, candidatos = {}, []
+    for host in ler_hosts(args.arquivo):
+        if host in registros:
+            resultados[host] = ('Ignorado', 'Não identificado', registros[host], '')
+            continue
+        motivo = rede(host)
+        if motivo:
+            resultados[host] = ('Excluído', 'Não identificado', motivo, '')
+            registros[host] = motivo
+        else:
+            candidatos.append(host)
+    # Persiste exclusões de rede mesmo se a validação de senha falhar.
+    if caminho:
+        salvar_blacklist(caminho, registros)
+    if candidatos:
+        referencias = [args.auth_host] if args.auth_host else candidatos
+        senha = validar(referencias, args.usuario)
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futuros = {pool.submit(sondar, h, args.usuario, senha): h for h in candidatos}
+            for futuro in as_completed(futuros):
+                host = futuros[futuro]
+                dados = futuro.result()
+                resultados[host] = dados
+                if dados[0] == 'Excluído':
+                    registros[host] = f'{dados[1]}: {dados[2]}'
+                print(f'{host:40} {dados[0]:10} {dados[1]} — {dados[2]}')
+    if caminho:
+        salvar_blacklist(caminho, registros)
+    relatorio(resultados)
 
-    arquivo, usuario = sys.argv[1], sys.argv[2]
-    if not Path(arquivo).exists():
-        sys.exit(f"arquivo nao encontrado: {arquivo}")
 
-    hosts = ler_hosts(arquivo)
-    if not hosts:
-        sys.exit("nenhum host na lista")
-
-    # senha digitada uma unica vez, sem eco na tela e sem gravar em disco
-    senha = getpass.getpass(f"senha para {usuario}: ")
-
-    print(f"\nsondando {len(hosts)} hosts com o usuario '{usuario}'\n")
-
-    resultados = []
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futuros = {pool.submit(classificar, h, usuario, senha): h for h in hosts}
-        for futuro in as_completed(futuros):
-            r = futuro.result()
-            resultados.append(r)
-            print(f"{r['status']:<14} {r['hostname']:<32} {r['detalhe']}")
-
-    # ordena para o relatorio ficar legivel: problemas primeiro
-    ordem = {"INACESSIVEL": 0, "AUTH_FALHOU": 1, "DEGRADADO": 2, "LENTO": 3, "OK": 4}
-    resultados.sort(key=lambda r: (ordem.get(r["status"], 9), r["hostname"]))
-
-    # resumo por status
-    contagem = {}
-    for r in resultados:
-        contagem[r["status"]] = contagem.get(r["status"], 0) + 1
-
-    print("\n" + "-" * 58)
-    for status, qtd in sorted(contagem.items()):
-        print(f"{status:<14} {qtd}")
-    print("-" * 58)
-
-    # arquivo de saida
-    SAIDA_DIR.mkdir(exist_ok=True)
-    saida = SAIDA_DIR / f"probe_{datetime.now():%Y%m%d_%H%M%S}.csv"
-    with open(saida, "w", newline="", encoding="utf-8") as f:
-        escritor = csv.DictWriter(f, fieldnames=list(resultados[0].keys()))
-        escritor.writeheader()
-        escritor.writerows(resultados)
-
-    print(f"\nrelatorio salvo em {saida}")
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
