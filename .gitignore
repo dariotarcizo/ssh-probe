@@ -1,0 +1,12 @@
+# Dados locais de execução
+/master.txt
+/hosts.txt
+/blacklist.txt
+/linux.txt
+/out/
+
+# Configurações locais
+/.env
+/.venv/
+__pycache__/
+*.pyc
