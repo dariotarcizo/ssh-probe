@@ -179,6 +179,71 @@ def relatorio(resultados):
     print(f'\nLinux confirmados: {len(linux)} de {len(resultados)}. Arquivos: {pasta}')
 
 
+def interativo(args):
+    hosts = ler_hosts(args.arquivo)
+    registros = ler_blacklist(args.blacklist)
+    caminho = Path(args.linux_file)
+    linux = set(ler_hosts(caminho)) if caminho.exists() else set()
+    resultados = {}
+    senha = None
+    motivos = ['Windows', 'Appliance de rede', 'Equipamento de telefonia',
+               'Equipamento de armazenamento', 'Servidor desativado',
+               'Fora do escopo de administração']
+    try:
+        for i, host in enumerate(hosts, 1):
+            if host in registros or host in linux:
+                continue
+            dados = ('Pendente', 'Não identificado', 'Não sondado', '')
+            while True:
+                print(f'\n[{i}/{len(hosts)}] {host}')
+                acao = input('[B] Blacklist [S] Sondar [L] Linux [P] Pular [Q] Sair: ').strip().lower()
+                if acao == 'q':
+                    return
+                if acao == 's':
+                    motivo = rede(host)
+                    if motivo:
+                        dados = ('Pendente', 'Não identificado', motivo, '')
+                    else:
+                        if senha is None:
+                            senha = validar([args.auth_host or host], args.usuario)
+                        dados = sondar(host, args.usuario, senha)
+                    print(' | '.join(map(str, dados)))
+                    resultados[host] = dados
+                    continue
+                if acao == 'b':
+                    for n, motivo in enumerate(motivos, 1):
+                        print(f'{n}. {motivo}')
+                    print('7. Outro motivo')
+                    escolha = input('Motivo: ').strip()
+                    if escolha in ('1', '2', '3', '4', '5', '6'):
+                        motivo = motivos[int(escolha)-1]
+                    elif escolha == '7':
+                        motivo = input('Descrição: ').strip()
+                        if not motivo:
+                            continue
+                    else:
+                        continue
+                    registros[host] = motivo
+                    salvar_blacklist(args.blacklist, registros)
+                    resultados[host] = ('Excluído', dados[1], motivo, dados[3])
+                    break
+                if acao == 'l':
+                    linux.add(host)
+                    caminho.write_text(''.join(h + '\n' for h in sorted(linux)), encoding='utf-8')
+                    resultados[host] = dados if dados[0] == 'Linux' else (
+                        'Linux', 'Linux', 'Classificação manual', '')
+                    break
+                if acao == 'p':
+                    resultados[host] = ('Pendente', dados[1], dados[2], dados[3])
+                    break
+    except (KeyboardInterrupt, EOFError):
+        print('\nSessão interrompida.')
+    finally:
+        if resultados:
+            relatorio(resultados)
+        print(f'Lista Linux: {caminho} | Blacklist: {args.blacklist}')
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('arquivo', nargs='?')
@@ -189,7 +254,19 @@ def main():
     p.add_argument('--select')
     p.add_argument('--reason')
     p.add_argument('--auth-host', help='Servidor Linux conhecido para validar a senha')
+    p.add_argument('--interactive', action='store_true')
+    p.add_argument('--linux-file', default='linux.txt')
     args = p.parse_args()
+    if args.interactive:
+        if not (args.arquivo and args.usuario and args.blacklist):
+            p.error('--interactive exige arquivo, usuario e --blacklist.')
+        if args.add or args.add_file or args.select or args.reason:
+            p.error('Não combine edição em lote com --interactive.')
+        caminhos = [Path(x).resolve() for x in (args.arquivo, args.blacklist, args.linux_file)]
+        if len(set(caminhos)) != 3:
+            p.error('Use arquivos distintos para entrada, blacklist e lista Linux.')
+        interativo(args)
+        return
     if not args.arquivo:
         if not args.blacklist:
             p.error('Informe uma lista de hosts ou --blacklist.')
